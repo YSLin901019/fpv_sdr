@@ -83,11 +83,12 @@ cd fpv-sdr
 | `set <CH>` / `freq <MHz>` | tune + view a channel (`set R6`) or frequency (`freq 5843`) |
 | `sdr <name>` | switch radio (`uhd`, `hackrf`, `bladerf`, `pluto`) — detected at startup |
 | `gain <dB>` / `lna <dB>` / `vga <dB>` | fixed RX gain, used when AGC is off (HackRF 24; `gain` sets both LNA+VGA) |
-| `agc <on\|off\|dBFS>` | auto RX gain — tracks LNA/VGA to hold the ADC level (**on by default**, target −20 dBFS; `agc off` pins a fixed gain) |
+| `agc <on\|off\|dBFS>` | auto RX gain — tracks the radio's gain (LNA/VGA on HackRF) to hold the ADC level (**on by default**, target −20 dBFS; `agc off` pins a fixed gain) |
 | `samp-rate <Msps>` | capture bandwidth — auto per SDR; raise/lower if needed (`samp-rate 14`) |
 | `margin <dB>` | how far over the noise floor counts as a signal (default 12) |
 | `rotate` / `contrast` / `record <file>` | adjust + capture video |
 | `standard <ntsc\|pal>` (or `pal` / `ntsc`) | switch video standard — `pal` = 625/50, 360×288 (EU cameras); default `ntsc` |
+| `demod <fm\|am>` (or `am` / `fm`) | video modulation, for both viewing and scanning; default `fm` |
 | `band <58\|12>` | scan band: 5.x GHz (default) or 1.2/1.3 GHz long-range — fit the matching antenna |
 | `list` / `log` / `stop` / `quit` | channels / history / stop / exit |
 
@@ -131,6 +132,7 @@ channel, use `scan loop` for constant monitoring.
 | a known channel isn't being found | `margin 8` (detect weaker signals) |
 | frame split by a black bar | hold **↓** until the bar rolls off the bottom |
 | PAL camera | `pal` |
+| AM transmitter | `am` — `am:neg sync` in the status line means line sync was found; `no-sync` means it is not AM video |
 | flat picture on 1.2/1.3 GHz | raise `contrast` — that band uses less FM deviation than 5.8 GHz, so the demod output is weaker |
 
 
@@ -160,6 +162,13 @@ transmitter at 5 ft locked best at 32/32. `agc off` pins the fixed `gain` value 
 offset that keeps the back porch above the decoder's `-0.020` sync threshold is derived from
 `contrast`, so one knob moves both. For a transmitter with very different FM deviation, measure its
 back-porch and sync-tip levels and pass `--sync-mid`.
+
+- In `am` mode the picture is the envelope of the IQ. Sync tip and blanking are measured from it
+every 20 ms and mapped to the decoder's levels, so distance, gain, modulation depth and polarity
+need no setting (`contrast` defaults to 1.0). The radio is tuned 3 MHz off so the carrier stays
+clear of its DC correction. Tested with synthetic signals only, not yet with an AM transmitter.
+
+- How decoding works, in Traditional Chinese: [docs/decoding-pipeline.zh-TW.md](docs/decoding-pipeline.zh-TW.md).
 
 ## Supported radios
 

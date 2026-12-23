@@ -23,11 +23,14 @@ except Exception:
     NTSC = None
     HAVE_NTSC = False
 
+import fpv_am
 from fpv_sdr import build_source, quad_demod_gain, UHD_ALIASES
 import fpv_spectrum
 
 if hasattr(gr, 'logging') and hasattr(gr, 'log_levels'):
-    gr.logging().set_default_level(gr.log_levels.critical)
+    _log = gr.logging()
+    if hasattr(_log, 'set_default_level'):      # absent before GNU Radio 3.10.2 or so
+        _log.set_default_level(gr.log_levels.critical)
 
 
 def integrate_psd(psd, center, samp_rate, freq, in_bw, sh_bw):
@@ -90,7 +93,8 @@ def chunk_plan(freqs, usable):
 class detector(gr.top_block):
     def __init__(self, sdr, samp_rate, gain, start_freq, dev_args, antenna,
                  loc_nfft=4096, loc_margin=6.0, lna=None, vga=None, amp=False,
-                 want_lock=True, standard='ntsc'):
+                 want_lock=True, standard='ntsc', demod='fm',
+                 want_sync=True):
         gr.top_block.__init__(self, "FPV Detector", catch_exceptions=True)
         self.samp_rate = samp_rate
         self.is_hackrf = (str(sdr).lower() == 'hackrf')
@@ -102,6 +106,9 @@ class detector(gr.top_block):
 
         pwr_win = max(1, int(samp_rate * 0.005))
         lock_win = max(1, int(samp_rate * 0.02))
+
+        self.is_am = (str(demod).lower() == 'am')
+        self.tune_off = fpv_am.tune_offset(samp_rate) if self.is_am else 0.0
 
         self.have_lock = HAVE_NTSC and not self.is_hackrf and want_lock
 
@@ -132,6 +139,24 @@ class detector(gr.top_block):
         self.vprobe = blocks.probe_signal_vf(loc_nfft)
         self.connect(self.dcblock, self.s2v, self.fftc,
                      self.fmag2, self.favg, self.vprobe)
+
+        if self.is_am and want_sync:
+            dec = max(1, int(samp_rate / 18e6))
+            rate = samp_rate / dec
+            keep = max(1, int(rate / fpv_am.EST_RATE))
+            self.am_chan = filter.freq_xlating_fir_filter_ccf(
+                dec, fpv_am.channel_taps(samp_rate, fpv_am.DETECT_BW, 3e6),
+                -self.tune_off, samp_rate)
+            self.am_mag = blocks.complex_to_mag(1)
+            self.am_freq = analog.quadrature_demod_cf(rate / (2 * math.pi))
+            taps = firdes.low_pass(1, rate, 1.25e6, 1.25e6, window.WIN_HAMMING, 6.76)
+            self.am_lpf = filter.fir_filter_fff(keep, taps)
+            self.am_flpf = filter.fir_filter_fff(keep, taps)
+            self.am_sink = fpv_am.level_sink(rate / keep, with_freq=True)
+            # ahead of the DC blocker when the carrier could not be moved off 0 Hz
+            self.connect(self.dcblock if self.tune_off else self.src,
+                         self.am_chan, self.am_mag, self.am_lpf, (self.am_sink, 0))
+            self.connect(self.am_chan, self.am_freq, self.am_flpf, (self.am_sink, 1))
 
         if self.have_lock:
             self.qdemod = analog.quadrature_demod_cf(quad_demod_gain(samp_rate))
@@ -189,6 +214,26 @@ class detector(gr.top_block):
             m2 = self.pwr_probe.level()
             n = 1
         return cv_from_moments(m1 / n, m2 / n)
+
+    def am_sync(self, dwell, interval=0.02):
+        """Medians over dwell seconds: share of line syncs found in the envelope, and
+        how far the carrier moves in Hz."""
+        got = []
+        swing = []
+        end = time.time() + dwell
+        while not got or time.time() < end:
+            time.sleep(interval)
+            got.append(self.am_sink.est.quality)
+            swing.append(self.am_sink.swing)
+        got.sort()
+        swing.sort()
+        return got[len(got) // 2], swing[len(swing) // 2]
+
+    def off_carrier(self, center, freqs):
+        """An AM carrier on the tuned frequency vanishes into the DC notch, so
+        nudge the FFT chunk to sit between channels."""
+        return max((center + s * 0.5e6 for s in (0, 1, -1, 2, -2, 3, -3)),
+                   key=lambda c: min(abs(c - f) for f in freqs))
 
     def lock_metric(self):
         if not self.have_lock:
@@ -259,7 +304,11 @@ class detector(gr.top_block):
 
     def survey(self, chans, usable, dwell, settle, in_bw, sh_bw):
         uniq = sorted(set(f for _, f in chans))
-        centers = chunk_plan(uniq, usable)
+        if self.is_am:
+            narrow = usable - 3e6 if usable > 6e6 else usable
+            centers = [self.off_carrier(c, uniq) for c in chunk_plan(uniq, narrow)]
+        else:
+            centers = chunk_plan(uniq, usable)
         half_u = usable / 2.0
         assign = {}
         for f in uniq:
@@ -322,7 +371,7 @@ class detector(gr.top_block):
         c = init_freq
         last = None
         for _ in range(max(1, iters)):
-            self.retune(c)
+            self.retune(c + self.tune_off)
             time.sleep(settle)
             m = self.spectrum_center(dwell)
             if m is None:
@@ -366,7 +415,8 @@ def main():
     ap.add_argument('--confirm', choices=('auto', 'cv', 'ntsc', 'snr'), default='auto',
                     help='carrier confirm: auto (FM envelope-CV gate, plus NTSC sync-lock '
                          'as an ADDITIVE second pass where the decoder is built — lock can '
-                         'only help accept, never reject); cv (force CV only); ntsc (force '
+                         'only help accept, never reject), or line sync in the envelope with '
+                         '--demod am; cv (force CV only); ntsc (force '
                          'NTSC-lock only); snr (SNR+narrow-peak only, no carrier confirm)')
     ap.add_argument('--usable-frac', type=float, default=0.8,
                     help='fraction of the sample rate kept per FFT chunk (drops rolled-off band edges)')
@@ -413,6 +463,8 @@ def main():
     ap.add_argument('--standard', choices=('ntsc', 'pal'), default='ntsc',
                     help='analog video standard for the NTSC-lock confirm path '
                          '(ntsc default; pal = 625/50). Only affects --confirm ntsc.')
+    ap.add_argument('--demod', choices=('fm', 'am'), default='fm',
+                    help='modulation to look for; am confirms on line sync in the envelope')
     ap.add_argument('channels', nargs='+')
     args = ap.parse_args()
 
@@ -427,6 +479,9 @@ def main():
         sys.stderr.write("[detect] no valid channels\n")
         return 2
 
+    if args.demod == 'am' and args.confirm in ('auto', 'ntsc'):
+        args.confirm = 'am'
+
     if not HAVE_NTSC and (args.sdr or '').lower() in UHD_ALIASES \
             and args.confirm in ('auto', 'ntsc'):
         sys.stderr.write(
@@ -438,7 +493,9 @@ def main():
     tb = detector(args.sdr, args.samp_rate, args.gain,
                   chans[0][1], args.dev_args, args.antenna,
                   lna=args.lna, vga=args.vga, amp=args.amp,
-                  want_lock=want_lock, standard=args.standard)
+                  want_lock=want_lock, standard=args.standard, demod=args.demod,
+                  want_sync=(args.confirm == 'am' and not args.spectrum
+                             and not args.survey_only))
 
     def _clean_exit(sig=None, frame=None):
         tb.stop()
@@ -552,12 +609,17 @@ def main():
                 else:
                     center = seed
                 name, freq = nearest_channel(chans, center, hit_names)
-                tb.retune(center)
+                tb.retune(center + tb.tune_off)
                 time.sleep(args.settle)
+                if tb.is_am:
+                    freq = center   # few AM channels follow a grid; view where it is
+                sync = None
                 cv = None
                 lk = None
                 if confirm == 'cv':
                     cv = tb.envelope_cv(args.lock_dwell)
+                elif confirm == 'am':
+                    sync, swing = tb.am_sync(args.lock_dwell)
                 elif confirm == 'ntsc' and tb.have_lock:
                     time.sleep(args.lock_dwell)
                     lk = tb.lock_metric()
@@ -567,6 +629,8 @@ def main():
                     ok = cv_ok
                 elif confirm == 'ntsc':
                     ok = lk_ok
+                elif confirm == 'am':
+                    ok = sync >= fpv_am.MIN_LOCK and swing <= fpv_am.MAX_SWING
                 else:
                     ok = True
                 parts = []
@@ -574,6 +638,9 @@ def main():
                     parts.append("env-CV %.2f%s" % (cv, " ok" if cv_ok else " no"))
                 if lk is not None:
                     parts.append("NTSC-lock %.2f%s" % (lk, " ok" if lk_ok else " no"))
+                if sync is not None:
+                    parts.append("AM line sync %.0f%%, carrier swing %.2f MHz%s"
+                                 % (100 * sync, swing / 1e6, " ok" if ok else " no"))
                 mlabel = " + ".join(parts) if parts else "SNR+peak only"
                 print("DETECT CENTER %.0f %.1f 0 fft" % (center, cand[2]),
                       flush=True)

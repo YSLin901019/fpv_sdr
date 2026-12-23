@@ -77,7 +77,7 @@ fi
 CC_PY="${GR_PY:-$(command -v python3)}"
 if [[ -n "$CC_PY" ]]; then
     if "$CC_PY" -m py_compile \
-        fpv_detect.py fpv_viewer.py fpv_sdr.py fpv_spectrum.py fpv_display.py tools/fpv_tune.py 2>/tmp/fpv-sdr-pycompile.log; then
+        fpv_detect.py fpv_viewer.py fpv_am.py fpv_sdr.py fpv_spectrum.py fpv_display.py tools/fpv_tune.py 2>/tmp/fpv-sdr-pycompile.log; then
         pass "py_compile all modules ($CC_PY)"
     else
         fail "py_compile failed"; sed 's/^/      /' /tmp/fpv-sdr-pycompile.log
@@ -86,6 +86,11 @@ if [[ -n "$CC_PY" ]]; then
         pass "PAL/NTSC decode math ($(grep -c -- '-> PASS' /tmp/fpv-sdr-pal.log) gradient checks; $(grep -q 'real decoder' /tmp/fpv-sdr-pal.log && echo 'incl. live C++' || echo 'model only'))"
     else
         fail "PAL/NTSC decode math model failed"; sed 's/^/      /' /tmp/fpv-sdr-pal.log
+    fi
+    if "$CC_PY" tests/test_agc.py >/tmp/fpv-sdr-agc.log 2>&1; then
+        pass "AGC gain control ($(grep -c -- '-> PASS' /tmp/fpv-sdr-agc.log) checks)"
+    else
+        fail "AGC gain control failed"; sed 's/^/      /' /tmp/fpv-sdr-agc.log
     fi
 else
     skip "no python3 found — cannot py_compile"
@@ -104,6 +109,11 @@ if [[ -n "$GR_PY" ]]; then
         pass "import gnuradio.NTSC (decoder installed)"
     else
         warn "gnuradio.NTSC not installed — run ./setup.sh"
+    fi
+    if "$GR_PY" tests/test_am_decode.py levels >/tmp/fpv-sdr-am.log 2>&1; then
+        pass "AM level estimator ($(grep -c -- '-> PASS' /tmp/fpv-sdr-am.log) cases)"
+    else
+        fail "AM level estimator failed"; sed 's/^/      /' /tmp/fpv-sdr-am.log
     fi
     "$GR_PY" -c "import gnuradio.soapy" 2>/dev/null && pass "gr-soapy present (HackRF/BladeRF path)" || warn "gr-soapy missing (needed for HackRF/BladeRF; UHD radios don't need it)"
 else

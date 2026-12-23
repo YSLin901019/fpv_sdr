@@ -48,9 +48,17 @@ the run (an optional piece is missing, or a check couldn't run here yet — inst
 | 2. No moving deps | `setup.sh` builds `vendor/` — no PR fetch, no `git apply`, no upstream clone |
 | 3. Shell syntax | `bash -n` every script; `shellcheck` if installed |
 | 4. Python | `fpv_env.sh` resolves a GNU Radio Python; `py_compile` every module |
-| 5. Imports | `gnuradio.gr`, `numpy`, `PIL`, `gnuradio.NTSC`, `gnuradio.soapy` |
+| 5. Imports | `gnuradio.gr`, `numpy`, `PIL`, `gnuradio.NTSC`, `gnuradio.soapy`; AM level estimator |
 | 6. SDR drivers | SoapySDR factories, UHD tools, `ffplay`; on WSL2, whether an SDR is in `lsusb` |
 | 7. App boots/runs | drives `fpv_scanner.sh` headless (`list` then `quit`) — confirms it boots, resolves Python, runs a command (no radio) |
+
+## AGC and AM mode
+
+`python3 tests/test_agc.py` checks the AGC's gain control for each radio type (pure Python).
+
+`python3 tests/test_am_decode.py` runs the real viewer and detector on synthetic AM video (no radio;
+needs the built decoder). Run part of it with `levels`, `viewer` or `detect`, plus a word from a
+case label, e.g. `viewer pal`. The smoke test includes `levels`.
 
 ## Step 3 — on-air hardware tests (need a powered VTX)
 

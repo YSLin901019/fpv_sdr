@@ -30,23 +30,19 @@ except Exception:
     video_sdl = None
     HAVE_SDL = False
 
-from fpv_sdr import build_source, quad_demod_gain, UHD_ALIASES
+import fpv_am
+from fpv_sdr import build_source, gain_control, quad_demod_gain, UHD_ALIASES
 from fpv_display import frame_sink
 
 LOCK_FULL = 5.0
 
 SYNC_THRESHOLD = -0.020
 SYNC_MID = -0.0273
+CONTRAST = {'fm': 1.35, 'am': 1.0}
 
 
 def level_offset(contrast, sync_mid=SYNC_MID):
     return SYNC_THRESHOLD - sync_mid * contrast
-
-
-def split_gain(total, lna_max=32.0):
-    lna = max(0.0, min(float(lna_max), float(int(total) // 8 * 8)))
-    vga = max(0.0, min(62.0, round((float(total) - lna) / 2.0) * 2.0))
-    return lna, vga
 
 
 class viewer(gr.top_block):
@@ -54,8 +50,8 @@ class viewer(gr.top_block):
                  frame_out='/tmp/fpv_frame.png', record_path=None, live=True, dcblock=True,
                  rotate=0, oversample=2, contrast=1.0, lna=None, vga=None, amp=False,
                  standard='ntsc', display='auto', video_offset=None, video_bw=1.25e6,
-                 sync_mid=SYNC_MID, agc=False, agc_target=-20.0, agc_lna_max=32.0,
-                 if_offset=0.0):
+                 sync_mid=None, agc=False, agc_target=-20.0, agc_lna_max=32.0,
+                 if_offset=None, demod='fm', am_polarity='auto'):
         gr.top_block.__init__(self, "FPV Viewer", catch_exceptions=True)
         self.samp_rate = samp_rate
         self.frequency_carrier = freq
@@ -67,9 +63,16 @@ class viewer(gr.top_block):
         oversample = max(1, int(oversample))
         self.cap_rate = cap_rate = samp_rate * oversample
         video_bw = float(video_bw)
+        self.is_am = str(demod).lower() == 'am'
+        if if_offset is None:
+            if_offset = fpv_am.tune_offset(cap_rate, video_bw) if self.is_am else 0.0
         self.if_offset = float(if_offset)
         if self.if_offset and abs(self.if_offset) > cap_rate / 2.0 - video_bw:
             self.if_offset = 0.0
+        if self.is_am:
+            # On 0 Hz it would erase the AM carrier; with the carrier moved off 0 Hz the
+            # filters after it already remove the DC spike, and it is the costliest block.
+            dcblock = False
         self.src, self._retune = build_source(
             cap_rate, freq + self.if_offset, gain, sdr=sdr, dev_args=dev_args,
             antenna=antenna, lna=lna, vga=vga, amp=amp)
@@ -78,8 +81,6 @@ class viewer(gr.top_block):
         self.low_pass_filter_1 = filter.fir_filter_fff(
             oversample,
             firdes.low_pass(1, cap_rate, video_bw, video_bw, window.WIN_HAMMING, 6.76))
-        self.analog_quadrature_demod_cf_0 = analog.quadrature_demod_cf(
-            quad_demod_gain(cap_rate) * contrast)
         self.NTSC_decoder_c_0 = NTSC.decoder_c(samp_rate, std_code)
 
         if sdr.lower() in UHD_ALIASES or not dcblock:
@@ -95,13 +96,20 @@ class viewer(gr.top_block):
             self.connect(tail, (self.if_mix, 0))
             self.connect(self.if_lo, (self.if_mix, 1))
             tail = self.if_mix
-        self.connect(tail, (self.analog_quadrature_demod_cf_0, 0))
-        self.connect((self.analog_quadrature_demod_cf_0, 0), (self.low_pass_filter_1, 0))
+        self.contrast = float(contrast)
+        if sync_mid is None:
+            sync_mid = fpv_am.SYNC_MID_AM if self.is_am else SYNC_MID
         self.sync_mid = float(sync_mid)
         self.video_offset = (level_offset(contrast, self.sync_mid)
                              if video_offset is None else float(video_offset))
-        self.video_level = blocks.add_const_ff(self.video_offset)
-        self.connect((self.low_pass_filter_1, 0), self.video_level)
+        if self.is_am:
+            self._connect_am(tail, cap_rate, samp_rate, am_polarity)
+        else:
+            self.analog_quadrature_demod_cf_0 = analog.quadrature_demod_cf(
+                quad_demod_gain(cap_rate) * contrast)
+            self.video_level = blocks.add_const_ff(self.video_offset)
+            self.connect(tail, self.analog_quadrature_demod_cf_0,
+                         self.low_pass_filter_1, self.video_level)
         self.connect(self.video_level, (self.NTSC_decoder_c_0, 0))
 
         self.NTSC_video_stream_converter_c_0 = NTSC.video_stream_converter_c(
@@ -133,17 +141,10 @@ class viewer(gr.top_block):
 
         self.agc = bool(agc)
         self.agc_target = float(agc_target)
-        self.agc_lna_max = float(agc_lna_max)
-        self.agc_total = float(gain if lna is None else lna) + float(gain if vga is None else vga)
+        self.gain = gain_control(self.src, sdr, gain, lna, vga, agc_lna_max)
         self._agc_next = 0.0
         if self.agc:
-            l0, v0 = split_gain(self.agc_total, self.agc_lna_max)
-            self.agc_total = l0 + v0
-            try:
-                self.src.set_gain(0, 'LNA', l0)
-                self.src.set_gain(0, 'VGA', v0)
-            except (AttributeError, RuntimeError):
-                self.agc = False
+            self._apply_gain(self.gain.start)
         lvl_dec = max(1, int(cap_rate / 100e3))
         self.lvl_mag = blocks.complex_to_mag_squared(1)
         self.lvl_keep = blocks.keep_one_in_n(gr.sizeof_float, lvl_dec)
@@ -173,17 +174,45 @@ class viewer(gr.top_block):
                 record_path=record_path, live=live, title=title, rotate=rotate)
             self.connect((self.sync_delay, 0), (self.frame_sink_0, 0))
 
+    def _connect_am(self, tail, cap_rate, samp_rate, polarity):
+        self.am_chan = filter.fir_filter_ccf(1, fpv_am.channel_taps(cap_rate))
+        self.am_mag = blocks.complex_to_mag(1)
+        self.am_scale = blocks.multiply_const_ff(0.0)   # flat until levels are measured
+        self.video_level = blocks.add_const_ff(0.0)
+        self.connect(tail, self.am_chan, self.am_mag, self.low_pass_filter_1,
+                     self.am_scale, self.video_level)
+        dec = max(1, int(samp_rate / fpv_am.EST_RATE))
+        self.am_levels = None
+        self.am_keep = blocks.keep_one_in_n(gr.sizeof_float, dec)
+        self.am_sink = fpv_am.level_sink(samp_rate / dec, polarity, self._set_am_levels)
+        self.connect(self.low_pass_filter_1, self.am_keep, self.am_sink)
+
+    def _set_am_levels(self, sync, blank):
+        self.am_levels = (sync, blank)
+        gain, offset = fpv_am.envelope_map(sync, blank, self.contrast)
+        self.am_scale.set_k(gain)
+        self.video_level.set_k(offset + self.video_offset)
+
+    def am_status(self):
+        est = self.am_sink.est
+        return est.polarity, est.locked
+
     def retune(self, freq):
         self.frequency_carrier = freq
         self._retune(freq + self.if_offset)
 
     def set_contrast(self, contrast):
-        self.analog_quadrature_demod_cf_0.set_gain(quad_demod_gain(self.cap_rate) * contrast)
+        self.contrast = float(contrast)
+        if not self.is_am:
+            self.analog_quadrature_demod_cf_0.set_gain(quad_demod_gain(self.cap_rate) * contrast)
         self.set_video_offset(level_offset(contrast, self.sync_mid))
 
     def set_video_offset(self, offset):
         self.video_offset = float(offset)
-        self.video_level.set_k(self.video_offset)
+        if not self.is_am:
+            self.video_level.set_k(self.video_offset)
+        elif self.am_levels is not None:
+            self._set_am_levels(*self.am_levels)
 
     def _apply_sync(self):
         off = self.sync_center + self.v_lines * self.line_px + self.h_px
@@ -210,6 +239,15 @@ class viewer(gr.top_block):
         p = self.lvl_probe.level()
         return 10.0 * math.log10(p) if p > 1e-12 else -120.0
 
+    def _apply_gain(self, change, *args):
+        applied = self.gain.applied
+        try:
+            change(*args)
+        except gain_control.ERRORS as e:
+            self.agc = False
+            self.gain.applied = applied
+            sys.stderr.write("[fpv] AGC off, gain stays at %s: %s\n" % (self.gain.label(), e))
+
     def update_agc(self):
         rms = self.rf_dbfs()
         now = time.monotonic()
@@ -219,20 +257,8 @@ class viewer(gr.top_block):
         err = self.agc_target - rms
         if abs(err) < 1.0:
             return rms
-        total = max(0.0, min(102.0, self.agc_total + max(-10.0, min(10.0, err))))
-        lna, vga = split_gain(total, self.agc_lna_max)
-        if (lna, vga) != self.agc_gains():
-            try:
-                self.src.set_gain(0, 'LNA', lna)
-                self.src.set_gain(0, 'VGA', vga)
-            except (AttributeError, RuntimeError):
-                self.agc = False
-                return rms
-        self.agc_total = total
+        self._apply_gain(self.gain.set, self.gain.total + max(-10.0, min(10.0, err)))
         return rms
-
-    def agc_gains(self):
-        return split_gain(self.agc_total, self.agc_lna_max)
 
     def lock_metric(self):
         return self.lock_probe.level()
@@ -317,9 +343,11 @@ def run_sync_tuner(tb):
                 ovf = errlog.read().count(b'sO')
             except OSError:
                 ovf = 0
-            lna, vga = tb.agc_gains()
-            agc = "   rf:%+.0fdBFS%s lna:%d vga:%d" % (
-                rms, " agc" if tb.agc else "", lna, vga)
+            agc = "   rf:%+.0fdBFS%s %s" % (
+                rms, " agc" if tb.agc else "", tb.gain.label())
+            if tb.is_am:
+                pol, synced = tb.am_status()
+                agc += "   am:%s %s" % (pol, "sync" if synced else "no-sync")
             sys.stdout.write(
                 "\r[sync] V:%+4d lines  H:%+4d px   lock:%3d%%   ovf:%d%s\x1b[K" %
                 (v, h, tb.lock_pct(), ovf, agc))
@@ -361,13 +389,21 @@ def main():
                     help='rotate the displayed video by this many degrees')
     ap.add_argument('--oversample', type=int, default=1,
                     help='capture at oversample*samp-rate then decimate (wide demod, correct decoder timing)')
-    ap.add_argument('--contrast', type=float, default=1.35,
-                    help='scale the demodulated composite onto the decoder black/white window')
+    ap.add_argument('--demod', choices=('fm', 'am'), default='fm',
+                    help='video modulation: fm (default) or am (envelope of the IQ, with '
+                         'sync tip and blanking measured and mapped to decoder levels)')
+    ap.add_argument('--am-polarity', choices=('auto', 'neg', 'pos'), default='auto',
+                    help='AM only: neg = sync is the strongest level (broadcast NTSC/PAL), '
+                         'pos = sync is the weakest; auto picks the one with line sync')
+    ap.add_argument('--contrast', type=float, default=None,
+                    help='scale the demodulated composite onto the decoder black/white window '
+                         '(default 1.35 for fm, 1.0 for am)')
     ap.add_argument('--video-offset', type=float, default=None,
                     help='DC shift applied after --contrast; derived from --sync-mid when unset')
-    ap.add_argument('--sync-mid', type=float, default=SYNC_MID,
+    ap.add_argument('--sync-mid', type=float, default=None,
                     help='demodulated level midway between back porch and sync tip at '
-                         'contrast 1.0; the offset keeps the decoder threshold there')
+                         'contrast 1.0; the offset keeps the decoder threshold there '
+                         '(default %g for fm, %g for am)' % (SYNC_MID, fpv_am.SYNC_MID_AM))
     ap.add_argument('--video-bw', type=float, default=1.25e6,
                     help='baseband low-pass cutoff feeding the decoder; gr-ntsc-rc documents '
                          '1.25 MHz, wider passes more detail and more sync-edge noise')
@@ -380,20 +416,23 @@ def main():
                          'overlay, sdl-hw = SDL hardware (Xv) overlay, ffplay = pipe raw '
                          'frames to ffplay (use when the SDL window stays blank)')
     ap.add_argument('--agc', action='store_true',
-                    help='track RX gain to hold the ADC level at --agc-target; the HackRF has '
-                         'no hardware AGC, this steps LNA (8 dB) and VGA (2 dB) in software')
+                    help='track RX gain in software to hold the ADC level at --agc-target: '
+                         'LNA (8 dB steps) and VGA (2 dB) on HackRF, overall gain elsewhere')
     ap.add_argument('--agc-target', type=float, default=-20.0,
                     help='RMS level in dBFS the AGC aims for')
     ap.add_argument('--agc-lna-max', type=float, default=32.0,
                     help='ceiling on LNA so the AGC adds level with VGA instead of driving '
                          'the RF front end into compression')
-    ap.add_argument('--if-offset', type=float, default=0.0,
+    ap.add_argument('--if-offset', type=float, default=None,
                     help='tune this far off the channel and mix back in software, so the '
                          "zero-IF DC spike and the DC blocker's notch land beside the "
-                         'carrier instead of on it (e.g. 3e6); 0 disables')
+                         'carrier instead of on it (e.g. 3e6); 0 disables '
+                         '(default 0 for fm, up to 3e6 for am)')
     ap.add_argument('--no-keys', action='store_true',
                     help='disable the interactive arrow-key vertical/horizontal sync tuner')
     args = ap.parse_args()
+    if args.contrast is None:
+        args.contrast = CONTRAST[args.demod]
 
     if not HAVE_NTSC:
         sys.stderr.write(
@@ -411,7 +450,8 @@ def main():
                 standard=args.standard, display=args.display,
                 video_offset=args.video_offset, video_bw=args.video_bw,
                 sync_mid=args.sync_mid, agc=args.agc, agc_target=args.agc_target,
-                agc_lna_max=args.agc_lna_max, if_offset=args.if_offset)
+                agc_lna_max=args.agc_lna_max, if_offset=args.if_offset,
+                demod=args.demod, am_polarity=args.am_polarity)
 
     def sig_handler(sig=None, frame=None):
         tb.stop()
